@@ -4,6 +4,8 @@ constexpr int MIC_SCK = 12;
 constexpr int MIC_WS = 13;
 constexpr int MIC_SD = 14;
 constexpr int BUTTON_PIN = 4;
+constexpr int PREVIOUS_BUTTON_PIN = 7;
+constexpr int NEXT_BUTTON_PIN = 15;
 constexpr int LED_PIN = 17;       // LED1: запись / передача.
 constexpr int WIFI_LED_PIN = 16;  // LED2: соединение Wi-Fi.
 

@@ -10,7 +10,8 @@ import threading
 import time
 
 from cloud import CloudError
-from task_actions import apply_commands
+from task_actions import apply_commands, change_task_status
+from task_models import strip_duplicate_time
 
 MOSCOW = timezone(timedelta(hours=3), "Europe/Moscow")
 
@@ -93,7 +94,8 @@ class Planner:
             db.execute("""CREATE TABLE IF NOT EXISTS task_events (
                 job_id TEXT NOT NULL, command_index INTEGER NOT NULL, task_id TEXT NOT NULL,
                 action TEXT NOT NULL, before_status TEXT, after_status TEXT NOT NULL,
-                created_at TEXT NOT NULL, PRIMARY KEY (job_id,command_index,task_id)
+                created_at TEXT NOT NULL, first_voice_rowid INTEGER,
+                PRIMARY KEY (job_id,command_index,task_id)
             )""")
             event_columns = list(db.execute("PRAGMA table_info(task_events)"))
             primary_key = [row["name"] for row in sorted(event_columns, key=lambda row: row["pk"]) if row["pk"]]
@@ -107,6 +109,8 @@ class Planner:
                     SELECT job_id,command_index,task_id,action,before_status,after_status,created_at FROM task_events""")
                 db.execute("DROP TABLE task_events")
                 db.execute("ALTER TABLE task_events_upgrade RENAME TO task_events")
+            if "first_voice_rowid" not in {row["name"] for row in db.execute("PRAGMA table_info(task_events)")}:
+                db.execute("ALTER TABLE task_events ADD COLUMN first_voice_rowid INTEGER")
             db.execute("CREATE INDEX IF NOT EXISTS task_events_task ON task_events(task_id)")
         # Незавершённый вызов мог быть оплачен. Повтор — только явно.
         self.fail_interrupted_jobs("Сервер перезапущен во время обработки. Можно повторить запрос.")
@@ -192,15 +196,38 @@ class Planner:
         # Только названия: номера модель должна извлечь из речи, а не выбирать сама.
         with self.connect() as db:
             rows = db.execute("""
-                SELECT t.title FROM planner_tasks t LEFT JOIN voice_jobs source ON source.id=t.source_job
+                SELECT t.title,t.due_time FROM planner_tasks t LEFT JOIN voice_jobs source ON source.id=t.source_job
                 WHERE COALESCE(source.rowid,0) <= (SELECT rowid FROM voice_jobs WHERE id=?)
                 ORDER BY t.status='pending' DESC, t.rowid DESC LIMIT 200
             """, (job_id,)).fetchall()
-        return list(dict.fromkeys(row["title"] for row in rows))
+        return list(dict.fromkeys(strip_duplicate_time(row["title"], row["due_time"]) for row in rows))
 
-    def snapshot(self):
+    def delete_selected(self, task_id, version, accept_deleted=False):
         with self.connect() as db:
-            rows = db.execute("""SELECT * FROM planner_tasks ORDER BY
+            db.execute("BEGIN IMMEDIATE")
+            task = db.execute("SELECT status FROM planner_tasks WHERE id=?", (task_id,)).fetchone()
+            if task and task["status"] == "deleted" and accept_deleted:
+                return True
+            current_version = db.execute(
+                "SELECT COALESCE(MAX(rowid),0) FROM task_events WHERE task_id=?", (task_id,)
+            ).fetchone()[0]
+            if not task or task["status"] != "pending" or current_version != version:
+                return False
+            # Записи, принятые до нажатия кнопки, не могут отменить это изменение.
+            first_voice_rowid = db.execute("SELECT COALESCE(MAX(rowid),0)+1 FROM voice_jobs").fetchone()[0]
+            change_task_status(db, task_id, "pending", "deleted", uuid4().hex, 0, "delete", now(),
+                               first_voice_rowid=first_voice_rowid)
+        try:
+            self.export()
+        except OSError:
+            print("Не удалось обновить JSON-файл; данные сохранены в SQLite.", flush=True)
+        return True
+
+    def snapshot(self, include_task_versions=False):
+        with self.connect() as db:
+            version_column = (", COALESCE((SELECT MAX(rowid) FROM task_events WHERE task_id=t.id),0) AS event_version"
+                              if include_task_versions else "")
+            rows = db.execute(f"""SELECT t.*{version_column} FROM planner_tasks t ORDER BY
                 due_date IS NULL, due_date, due_time IS NULL, due_time, created_at, position, number""").fetchall()
             latest = db.execute("SELECT result FROM voice_jobs WHERE state='done' ORDER BY finished_order DESC,rowid DESC LIMIT 1").fetchone()
         tasks, archived = [], []

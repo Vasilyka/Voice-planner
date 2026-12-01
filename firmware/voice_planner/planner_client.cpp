@@ -3,159 +3,185 @@
 #include <HTTPClient.h>
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/queue.h>
 #include <freertos/task.h>
+#include <atomic>
+#include "offline_store.h"
 #include "planner_client.h"
 #include "planner_protocol.h"
 
 namespace {
-enum class CommandKind { Track, Ack, NextPage };
-struct ClientCommand { CommandKind kind; char jobId[33]; };
-QueueHandle_t commands = nullptr, events = nullptr;
-String baseUrl;
-uint32_t page = 0, pages = 1;
-char jobId[33] = {};
-PlannerEvent incoming = {}; // Не помещаем кадровый буфер на стек задачи.
-String revision;
+String baseUrl, uploadUrl, catalogRevision;
+TaskHandle_t worker = nullptr;
+std::atomic<bool> uploading{false};
+std::atomic<bool> serverOnline{false};
+std::atomic<const char*> errorMessage{nullptr};
+
+constexpr uint32_t IDLE_SYNC_MS = 30000;
+constexpr uint32_t OUTBOX_SYNC_MS = 2000;
 
 const char* field(cJSON* root, const char* name) {
   cJSON* value = cJSON_GetObjectItemCaseSensitive(root, name);
   return cJSON_IsString(value) ? value->valuestring : "";
 }
 
-bool getFrame(bool force) {
+bool syncCatalog(const PendingOperation* completed = nullptr) {
   WiFiClient client;
   HTTPClient http;
-  http.setConnectTimeout(1500);
-  http.setTimeout(2500);
-  const char* headers[] = {"X-Frame-Revision", "X-Pages", "X-Page"};
-  http.collectHeaders(headers, 3);
-  if (!http.begin(client, baseUrl + "/display/frame.bin?page=" + String(page))) return false;
+  http.setConnectTimeout(2500);
+  http.setTimeout(5000);
+  const char* headers[] = {"ETag", "X-Planner-Time"};
+  http.collectHeaders(headers, 2);
+  if (!http.begin(client, baseUrl + "/display/tasks.bin")) return false;
+  if (!catalogRevision.isEmpty()) http.addHeader("If-None-Match", catalogRevision);
   const int code = http.GET();
-  bool ok = code == 200 && http.getSize() == static_cast<int>(PLANNER_FRAME_BYTES);
-  if (ok) {
-    ok = readPlannerFrame(http.getStreamPtr(), incoming.pixels);
-    if (ok) {
-      const String nextRevision = http.header("X-Frame-Revision");
-      pages = static_cast<uint32_t>(max(1L, http.header("X-Pages").toInt()));
-      page = static_cast<uint32_t>(max(0L, http.header("X-Page").toInt()));
-      if (force || nextRevision != revision) {
-        incoming.kind = PlannerEventKind::Table;
-        snprintf(incoming.jobId, sizeof(incoming.jobId), "%s", jobId);
-        incoming.detail[0] = 0;
-        xQueueOverwrite(events, &incoming);
-      }
-      revision = nextRevision;
-    }
+  serverOnline.store(code == 200 || code == 304);
+  if (code == 200 || code == 304) {
+    const String timestamp = http.header("X-Planner-Time");
+    if (!timestamp.isEmpty()) syncPlannerClock(strtoul(timestamp.c_str(), nullptr, 10));
   }
-  http.end();
-  return ok;
+  if (code == 304)
+    return !catalogRevision.isEmpty() && (!completed || finishPendingOperation(*completed));
+  const int size = http.getSize();
+  if (code != 200 || size <= 0 || size > maxCatalogBytes()) {
+    Serial.printf("Список дел: HTTP %d, размер %d. Использую сохранённый список.\n", code, size);
+    return false;
+  }
+  File file = stageCatalog();
+  if (!file) return false;
+  const bool downloaded = http.writeToStream(&file) == size;
+  file.flush();
+  file.close();
+  if (!downloaded || !installStagedCatalog(completed)) {
+    discardStagedCatalog();
+    return false;
+  }
+  catalogRevision = http.header("ETag");
+  return true;
 }
 
-void sendStatus(PlannerEventKind kind, const char* message) {
-  incoming.kind = kind;
-  snprintf(incoming.jobId, sizeof(incoming.jobId), "%s", jobId);
-  snprintf(incoming.detail, sizeof(incoming.detail), "%s", message);
-  xQueueOverwrite(events, &incoming);
-}
-
-void pollJob() {
+PlannerJobState uploadRecording(const PendingOperation& operation, String& jobId) {
+  File file = openPendingRecording(operation);
+  if (!file) return PlannerJobState::Invalid;
   WiFiClient client;
   HTTPClient http;
-  http.setConnectTimeout(1500);
-  http.setTimeout(2500);
-  if (!http.begin(client, baseUrl + "/jobs/" + String(jobId) + "?compact=true")) {
-    sendStatus(PlannerEventKind::Error, "SERVER URL");
-    return;
+  http.setConnectTimeout(3500);
+  http.setTimeout(15000);
+  if (!http.begin(client, uploadUrl)) return PlannerJobState::Invalid;
+  http.addHeader("Content-Type", "audio/wav");
+  http.addHeader("X-Recording-Id", operation.task.id);
+  uploading.store(true);
+  const int code = http.sendRequest("POST", &file, file.size());
+  uploading.store(false);
+  serverOnline.store(code == 200);
+  Serial.printf("Отправка WAV из очереди: HTTP %d\n", code);
+  if (code != 200) return PlannerJobState::Invalid;
+  cJSON* json = cJSON_Parse(http.getString().c_str());
+  const char* id = field(json, "job_id");
+  const char* state = field(json, "processing");
+  PlannerJobState result = PlannerJobState::Invalid;
+  if (validPlannerAck(field(json, "status"), id, state)) {
+    jobId = id;
+    result = plannerJobState(state);
   }
-  const int code = http.GET();
-  const String response = code == 200 ? http.getString() : "";
-  http.end();
-  if (code != 200) { sendStatus(PlannerEventKind::Error, "STATUS OFFLINE"); return; }
-  cJSON* json = cJSON_Parse(response.c_str());
-  if (!json) { sendStatus(PlannerEventKind::Error, "BAD SERVER JSON"); return; }
-  if (strcmp(field(json, "id"), jobId) != 0) {
-    cJSON_Delete(json);
-    sendStatus(PlannerEventKind::Error, "BAD SERVER JSON");
-    return;
-  }
-  const PlannerJobState state = plannerJobState(field(json, "state"));
-  if (state == PlannerJobState::Done) {
-    // Повторяем выдачу результата, пока основной цикл не подтвердит его получение.
-    if (!getFrame(true)) sendStatus(PlannerEventKind::Error, "TABLE OFFLINE");
-  } else if (state == PlannerJobState::Failed || state == PlannerJobState::NeedsConfiguration) {
-    Serial.println("Planner: " + String(field(json, "error")));
-    sendStatus(PlannerEventKind::JobFailed, state == PlannerJobState::Failed ? "CLOUD FAILED" : "CLOUD NOT SET");
-    jobId[0] = 0;
-  }
-  if (state == PlannerJobState::Queued || state == PlannerJobState::Processing)
-    sendStatus(PlannerEventKind::Processing, "RECOGNIZING");
-  else if (state == PlannerJobState::Invalid)
-    sendStatus(PlannerEventKind::Error, "BAD JOB STATE");
   cJSON_Delete(json);
+  return result;
+}
+
+PlannerJobState pollRecording(String& jobId) {
+  WiFiClient client;
+  HTTPClient http;
+  http.setConnectTimeout(2500);
+  http.setTimeout(5000);
+  if (!http.begin(client, baseUrl + "/jobs/" + jobId + "?compact=true")) return PlannerJobState::Invalid;
+  const int code = http.GET();
+  serverOnline.store(code == 200 || code == 404);
+  if (code == 404) jobId = "";
+  if (code != 200) return PlannerJobState::Invalid;
+  cJSON* json = cJSON_Parse(http.getString().c_str());
+  const auto state = jobId == field(json, "id") ? plannerJobState(field(json, "state"))
+                                               : PlannerJobState::Invalid;
+  if (state == PlannerJobState::Failed) Serial.println("Planner: " + String(field(json, "error")));
+  cJSON_Delete(json);
+  return state;
+}
+
+int deleteTask(const CachedTask& task) {
+  WiFiClient client;
+  HTTPClient http;
+  http.setConnectTimeout(2500);
+  http.setTimeout(5000);
+  char version[24];
+  snprintf(version, sizeof(version), "%llu", static_cast<unsigned long long>(task.version));
+  if (!http.begin(client, baseUrl + "/planner/tasks/" + task.id + "?version=" + version +
+                           "&accept_deleted=true")) return 0;
+  const int code = http.sendRequest("DELETE");
+  serverOnline.store(code == 204 || code == 409);
+  return code;
 }
 
 void clientTask(void*) {
-  uint32_t lastRequest = millis() - 15000;
+  bool connected = false;
+  uint32_t lastRequest = 0, interval = IDLE_SYNC_MS;
+  String jobId;
+  bool operationDone = false;
+  const char* operationError = nullptr;
   while (true) {
-    ClientCommand command;
-    bool changed = false;
-    while (xQueueReceive(commands, &command, 0) == pdTRUE) {
-      if (command.kind == CommandKind::Track) {
-        snprintf(jobId, sizeof(jobId), "%s", command.jobId);
-        page = 0;
-        changed = true;
-      } else if (command.kind == CommandKind::Ack) {
-        if (strcmp(jobId, command.jobId) == 0) jobId[0] = 0;
+    const bool notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200)) > 0;
+    if (WiFi.status() != WL_CONNECTED) {
+      connected = false;
+      serverOnline.store(false);
+      continue;
+    }
+    if (connected && !notified && millis() - lastRequest < interval) continue;
+    connected = true;
+    lastRequest = millis();
+
+    PendingOperation operation;
+    if (!firstPendingOperation(operation)) {
+      const bool synced = syncCatalog();
+      interval = synced ? IDLE_SYNC_MS : OUTBOX_SYNC_MS * 3;
+      continue;
+    }
+    interval = OUTBOX_SYNC_MS;
+    if (!operationDone) {
+      if (operation.kind == OperationKind::Recording) {
+        const auto state = jobId.isEmpty() ? uploadRecording(operation, jobId) : pollRecording(jobId);
+        operationDone = state == PlannerJobState::Done || state == PlannerJobState::Failed ||
+                        state == PlannerJobState::NeedsConfiguration;
+        if (state == PlannerJobState::Failed) operationError = "CLOUD FAILED";
+        else if (state == PlannerJobState::NeedsConfiguration) operationError = "CLOUD NOT SET";
       } else {
-        page = (page + 1) % pages;
-        changed = true;
+        const int code = deleteTask(operation.task);
+        operationDone = code == 204 || code == 409;
+        if (code == 409) operationError = "LIST CHANGED";
       }
     }
-    const uint32_t interval = jobId[0] ? 2000 : 15000;
-    if (WiFi.status() == WL_CONNECTED && (changed || millis() - lastRequest >= interval)) {
-      lastRequest = millis();
-      if (jobId[0]) pollJob();
-      else getFrame(changed);
+    if (!operationDone) continue;
+    // Новый список и число ожидающих действий публикуются одним обновлением.
+    const bool synced = syncCatalog(&operation);
+    if (synced) {
+      if (operationError) errorMessage.store(operationError);
+      operationDone = false;
+      operationError = nullptr;
+      jobId = "";
     }
-    vTaskDelay(pdMS_TO_TICKS(100));
   }
-}
-
-bool sendCommand(CommandKind kind, const char* id) {
-  if (!commands) return false;
-  ClientCommand command{};
-  command.kind = kind;
-  snprintf(command.jobId, sizeof(command.jobId), "%s", id);
-  return xQueueSend(commands, &command, 0) == pdTRUE;
 }
 }
 
 bool beginPlannerClient(const char* voiceUrl) {
-  baseUrl = voiceUrl;
+  uploadUrl = voiceUrl;
+  baseUrl = uploadUrl;
   if (!baseUrl.endsWith("/voice")) return false;
   baseUrl.remove(baseUrl.length() - 6);
-  commands = xQueueCreate(4, sizeof(ClientCommand));
-  events = xQueueCreate(1, sizeof(PlannerEvent));
-  if (!commands || !events) {
-    if (commands) vQueueDelete(commands);
-    if (events) vQueueDelete(events);
-    commands = events = nullptr;
-    return false;
-  }
-  if (xTaskCreatePinnedToCore(clientTask, "planner-http", 6144, nullptr, 1, nullptr, 0) != pdPASS) {
-    vQueueDelete(commands); vQueueDelete(events);
-    commands = events = nullptr;
-    return false;
-  }
-  return true;
+  return xTaskCreatePinnedToCore(clientTask, "planner-http", 6144, nullptr, 1, &worker, 0) == pdPASS;
 }
 
-bool trackPlannerJob(const char* id) {
-  return validPlannerJobId(id) && sendCommand(CommandKind::Track, id);
+void wakePlannerClient() {
+  if (worker) xTaskNotifyGive(worker);
 }
-void acknowledgePlannerJob(const char* id) { sendCommand(CommandKind::Ack, id); }
-void nextPlannerPage() { sendCommand(CommandKind::NextPage, ""); }
-bool receivePlannerEvent(PlannerEvent& event) {
-  return events && xQueueReceive(events, &event, 0) == pdTRUE;
-}
+
+bool plannerUploading() { return uploading.load(); }
+bool plannerServerOnline() { return serverOnline.load(); }
+
+const char* takePlannerError() { return errorMessage.exchange(nullptr); }

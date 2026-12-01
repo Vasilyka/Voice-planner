@@ -1,7 +1,28 @@
 """Формат задач, общий для облачного разбора, JSON-файла и таблицы."""
 from datetime import date, time
+import re
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def strip_duplicate_time(title, due_time):
+    if not due_time or not re.fullmatch(r"\d{2}:\d{2}", due_time):
+        return title
+    if re.search(r"\d{1,2}:\d{2}\s*[-–—]\s*\d{1,2}:\d{2}", title):
+        return title
+    hour, minute = due_time.split(":")
+    clock = rf"(?<![\w:])(?:{hour}|{int(hour)}):{minute}(?![\w:]|\.\w)"
+    explicit = rf"\(\s*(?:(?:в|на|к)\s+)?{clock}\s*\)|\b(?:в|на|к)\s+{clock}"
+    cleaned = re.sub(explicit, "", title, flags=re.IGNORECASE)
+    cleaned = re.sub(rf"^\s*{clock}(?:\s*[,—–-]\s*|\s+)", "", cleaned)
+    suffix = re.search(rf"(?:\s*[,—–-]\s*|\s+){clock}([.!?]?)\s*$", cleaned)
+    if suffix and not re.search(r"\b(?:с|до|после|около)\s*$", cleaned[:suffix.start()], re.IGNORECASE):
+        cleaned = cleaned[:suffix.start()] + suffix[1]
+    if cleaned == title:
+        return title
+    cleaned = re.sub(r"\s+([,.;!?])", r"\1", " ".join(cleaned.split())).strip(" ,—–-")
+    cleaned = re.sub(r"[,;]([.!?])$", r"\1", cleaned)
+    return cleaned if cleaned.strip(" ,—–-.:;!?()") else title
 
 
 class TaskDraft(BaseModel):
@@ -31,6 +52,7 @@ class TaskDraft(BaseModel):
 
     @model_validator(mode="after")
     def ambiguous_time(self):
+        self.title = strip_duplicate_time(self.title, self.due_time)
         if self.due_time and not self.due_date:
             self.needs_clarification = True
             self.note = (self.note + " Уточнить дату для указанного времени.").strip()[:240]

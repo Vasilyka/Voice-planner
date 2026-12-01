@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <SPI.h>
+#include <atomic>
 #include <string.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -21,6 +22,10 @@ uint8_t image[BUFFER_SIZE];
 uint8_t previousImage[BUFFER_SIZE];
 uint8_t tableImage[BUFFER_SIZE];
 SemaphoreHandle_t tableMutex = nullptr;
+uint32_t tableVersion = 0;
+std::atomic<uint32_t> displayedTable{0};
+std::atomic<uint32_t> errorDisplayedAt{0};
+std::atomic<bool> displayAvailable{false};
 constexpr uint32_t PARTIAL_GAP_MS = 300;
 constexpr unsigned MAX_PARTIAL_UPDATES = 5;
 uint32_t lastRefreshEnd = 0;
@@ -28,8 +33,10 @@ uint32_t lastRefreshEnd = 0;
 struct StatusFrame {
   ScreenState state;
   char detail[24];
+  PlannerIndicators indicators;
   uint32_t limitSeconds;
   uint32_t completedRecordings;
+  uint32_t tableVersion;
 };
 QueueHandle_t statusQueue = nullptr;
 // Изменяется только из основного цикла, вместе с отправкой StatusFrame.
@@ -48,12 +55,13 @@ RefreshMode chooseRefresh(const StatusFrame& status, bool initialized,
   if (status.completedRecordings != lastFullRecording &&
       !isRecordingState(status.state) && status.state != ScreenState::Sending && status.state != ScreenState::Processing)
     return RefreshMode::Full;
-  // Лимит из примера Good Display: следующая очистка — после записи.
-  return partialUpdates < MAX_PARTIAL_UPDATES ? RefreshMode::Partial : RefreshMode::Skip;
+  if (partialUpdates < MAX_PARTIAL_UPDATES) return RefreshMode::Partial;
+  return status.state == ScreenState::Tasks || status.state == ScreenState::Error ? RefreshMode::Full
+                                                                                : RefreshMode::Skip;
 }
 
 // Шрифт 5 x 7. Каждый байт - столбец, младший бит - верхний пиксель.
-const char FONT_CHARS[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ:-.";
+const char FONT_CHARS[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ:-./";
 const uint8_t FONT[][5] = {
   {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00},
   {0x42,0x61,0x51,0x49,0x46}, {0x21,0x41,0x45,0x4B,0x31},
@@ -74,7 +82,7 @@ const uint8_t FONT[][5] = {
   {0x3F,0x40,0x38,0x40,0x3F}, {0x63,0x14,0x08,0x14,0x63},
   {0x07,0x08,0x70,0x08,0x07}, {0x61,0x51,0x49,0x45,0x43},
   {0x00,0x36,0x36,0x00,0x00}, {0x08,0x08,0x08,0x08,0x08},
-  {0x00,0x60,0x60,0x00,0x00}
+  {0x00,0x60,0x60,0x00,0x00}, {0x60,0x18,0x04,0x02,0x01}
 };
 static_assert(sizeof(FONT) / sizeof(FONT[0]) == sizeof(FONT_CHARS) - 1,
               "Font table mismatch");
@@ -226,21 +234,63 @@ void centeredText(int y, const char *text, int scale = 1) {
   textAt((WIDTH - width) / 2, y, text, scale);
 }
 
+void drawIcon(int x, const uint16_t (&rows)[9], bool connected = true) {
+  constexpr int y = 373;
+  for (int row = 0; row < 9; ++row)
+    for (int column = 0; column < 12; ++column)
+      if (rows[row] & (0x800 >> column)) pixel(x + column, y + row);
+  if (!connected) {
+    for (int row = -1; row <= 9; ++row) {
+      const int slash = x + 10 - row;
+      pixel(slash - 2, y + row, false);
+      fillRect(slash - 1, y + row, 3, 1);
+      pixel(slash + 2, y + row, false);
+    }
+  }
+}
 
-void drawStatus(const StatusFrame& status) {
+void drawPlannerFooter(const PlannerIndicators& status) {
+  static constexpr uint16_t QUEUE_ICON[9] = {0x060, 0x060, 0x060, 0x1F8, 0x0F0, 0x060, 0x801, 0x801, 0xFFF};
+  static constexpr uint16_t WIFI_ICON[9] = {0x3FC, 0x402, 0x8F1, 0x108, 0x060, 0x090, 0, 0x060, 0x060};
+  static constexpr uint16_t SERVER_ICON[9] = {0xFFE, 0x802, 0xA0A, 0xFFE, 0, 0xFFE, 0x802, 0xA0A, 0xFFE};
+  char value[10];
+  snprintf(value, sizeof(value), "%hhu/%hhu", status.page, status.pages);
+  textAt(4, 374, value);
+  if (status.clarification) {
+    pixel(53, 374); pixel(54, 374); pixel(55, 375);
+    pixel(54, 376); pixel(53, 377); pixel(53, 379);
+  }
+  drawIcon(92, QUEUE_ICON);
+  snprintf(value, sizeof(value), "%hhu", status.pending);
+  textAt(107, 374, value);
+  drawIcon(139, WIFI_ICON, status.wifi);
+  drawIcon(166, SERVER_ICON, status.server);
+}
+
+bool drawStatus(const StatusFrame& status) {
   static const char* const titles[] = {
-    "CONNECTING", "READY", "RECORDING", "BUFFER FULL",
-    "SENDING", "SAVED", "ERROR", "PROCESSING", "TASKS"
+    "READY", "RECORDING", "BUFFER FULL", "SENDING", "ERROR", "PROCESSING", "TASKS"
   };
   memset(image, 0xFF, sizeof(image));
   if (status.state == ScreenState::Tasks) {
-    xSemaphoreTake(tableMutex, portMAX_DELAY);
-    for (int y = 0; y < HEIGHT; ++y)
-      for (int x = 0; x < WIDTH; ++x)
-        if (!(tableImage[y * (WIDTH / 8) + x / 8] & (0x80 >> (x & 7))))
-          pixel(x, y);
-    xSemaphoreGive(tableMutex);
-    return;
+    if (status.tableVersion) {
+      xSemaphoreTake(tableMutex, portMAX_DELAY);
+      if (status.tableVersion != tableVersion) {
+        xSemaphoreGive(tableMutex);
+        return false;
+      }
+      for (int y = 0; y < HEIGHT; ++y)
+        for (int x = 0; x < WIDTH; ++x)
+          if (!(tableImage[y * (WIDTH / 8) + x / 8] & (0x80 >> (x & 7))))
+            pixel(x, y);
+      xSemaphoreGive(tableMutex);
+    } else {
+      centeredText(22, "VOICE PLANNER", 2);
+      centeredText(170, "NO TASK DATA");
+      fillRect(0, 370, WIDTH, 1);
+    }
+    drawPlannerFooter(status.indicators);
+    return true;
   }
   frame(0, 0, WIDTH, HEIGHT);
   centeredText(22, "VOICE", 3);
@@ -261,6 +311,7 @@ void drawStatus(const StatusFrame& status) {
   else
     centeredText(285, "HOLD TO RECORD");
   centeredText(350, "16000 HZ MONO");
+  return true;
 }
 
 void displayTask(void*) {
@@ -278,18 +329,26 @@ void displayTask(void*) {
     }
     while (xQueueReceive(statusQueue, &status, 0) == pdTRUE) {}
     const RefreshMode mode = chooseRefresh(status, initialized, lastFullRecording, partialUpdates);
-    if (mode == RefreshMode::Skip) continue;
-    drawStatus(status);
-    if (mode == RefreshMode::Partial && memcmp(image, previousImage, BUFFER_SIZE) == 0)
+    if (!drawStatus(status)) continue;
+    if (initialized && mode != RefreshMode::Full && memcmp(image, previousImage, BUFFER_SIZE) == 0) {
+      displayedTable.store(status.tableVersion);
+      if (status.state == ScreenState::Error) errorDisplayedAt.store(millis());
       continue;
+    }
+    if (mode == RefreshMode::Skip) continue;
+    displayedTable.store(0);
     const bool full = mode == RefreshMode::Full;
     if (!refreshDisplay(full)) {
       digitalWrite(EPD_CS, HIGH);
       digitalWrite(EPD_RST, LOW);
       Serial.println("DISPLAY ERROR: disabled until reboot; audio remains available.");
+      displayAvailable.store(false);
       vTaskDelete(nullptr);
+      return;
     }
     memcpy(previousImage, image, BUFFER_SIZE);
+    displayedTable.store(status.tableVersion);
+    if (status.state == ScreenState::Error) errorDisplayedAt.store(millis());
     initialized = true;
     if (full) {
       partialUpdates = 0;
@@ -298,6 +357,18 @@ void displayTask(void*) {
       ++partialUpdates;
     }
   }
+}
+void enqueueStatus(ScreenState state, const char* detail, uint32_t limitSeconds,
+                   uint32_t version, const PlannerIndicators& indicators) {
+  if (!statusQueue) return;
+  StatusFrame frame = {};
+  frame.state = state;
+  frame.limitSeconds = limitSeconds;
+  frame.completedRecordings = completedRecordings;
+  frame.tableVersion = version;
+  snprintf(frame.detail, sizeof(frame.detail), "%s", detail);
+  frame.indicators = indicators;
+  xQueueOverwrite(statusQueue, &frame);
 }
 }  // namespace
 
@@ -310,7 +381,9 @@ bool beginStatusDisplay() {
   if (!tableMutex) return false;
   statusQueue = xQueueCreate(1, sizeof(StatusFrame));
   if (statusQueue == nullptr) { vSemaphoreDelete(tableMutex); return false; }
+  displayAvailable.store(true);
   if (xTaskCreatePinnedToCore(displayTask, "epaper", 4096, nullptr, 1, nullptr, 0) != pdPASS) {
+    displayAvailable.store(false);
     vQueueDelete(statusQueue);
     vSemaphoreDelete(tableMutex);
     statusQueue = nullptr;
@@ -320,23 +393,35 @@ bool beginStatusDisplay() {
 }
 
 void showStatus(ScreenState state, const char* detail, uint32_t limitSeconds) {
-  if (statusQueue == nullptr) return;
-  StatusFrame frame = {};
-  frame.state = state;
-  frame.limitSeconds = limitSeconds;
-  frame.completedRecordings = completedRecordings;
-  snprintf(frame.detail, sizeof(frame.detail), "%s", detail);
-  xQueueOverwrite(statusQueue, &frame);
+  if (state == ScreenState::Error) errorDisplayedAt.store(0);
+  enqueueStatus(state, detail, limitSeconds, 0, {});
 }
 
 void notifyRecordingFinished() {
   ++completedRecordings;
 }
 
-void showTaskTable(const uint8_t* pixels, uint32_t limitSeconds) {
-  if (!statusQueue) return;
+uint32_t showTaskTable(const uint8_t* pixels, const PlannerIndicators& indicators) {
+  if (!statusQueue) return 0;
+  if (!pixels) {
+    enqueueStatus(ScreenState::Tasks, "", 0, 0, indicators);
+    return 0;
+  }
   xSemaphoreTake(tableMutex, portMAX_DELAY);
   memcpy(tableImage, pixels, BUFFER_SIZE);
+  if (++tableVersion == 0) ++tableVersion;
+  const uint32_t version = tableVersion;
   xSemaphoreGive(tableMutex);
-  showStatus(ScreenState::Tasks, "", limitSeconds);
+  enqueueStatus(ScreenState::Tasks, "", 0, version, indicators);
+  return version;
+}
+
+uint32_t displayedTaskTable() {
+  return displayedTable.load();
+}
+
+bool errorScreenElapsed(uint32_t requestedAt, uint32_t duration) {
+  if (!displayAvailable.load()) return millis() - requestedAt >= duration;
+  const uint32_t shownAt = errorDisplayedAt.load();
+  return shownAt && millis() - shownAt >= duration;
 }

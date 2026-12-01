@@ -2,7 +2,12 @@
 #include <stdint.h>
 
 enum class ScreenState : uint8_t {
-  Connecting, Ready, Recording, BufferFull, Sending, Saved, Error, Processing, Tasks
+  Ready, Recording, BufferFull, Sending, Error, Processing, Tasks
+};
+
+struct PlannerIndicators {
+  uint8_t page = 1, pages = 1, pending = 0;
+  bool wifi = false, server = false, clarification = false;
 };
 
 bool beginStatusDisplay();
@@ -10,4 +15,6 @@ void showStatus(ScreenState state, const char* detail, uint32_t limitSeconds);
 
 void notifyRecordingFinished();
 
-void showTaskTable(const uint8_t* pixels, uint32_t limitSeconds);
+uint32_t showTaskTable(const uint8_t* pixels, const PlannerIndicators& indicators);
+uint32_t displayedTaskTable();
+bool errorScreenElapsed(uint32_t requestedAt, uint32_t duration);

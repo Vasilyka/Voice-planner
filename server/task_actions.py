@@ -2,6 +2,7 @@
 import re
 import unicodedata
 from uuid import uuid5, NAMESPACE_URL
+from task_models import strip_duplicate_time
 
 
 def normalize(text):
@@ -64,14 +65,31 @@ def task_view(row):
     return {key: row[key] for key in ("id", "number", "title", "due_date", "due_time", "status")}
 
 
+def change_task_status(db, task_id, before, after, operation_id, index, action, timestamp,
+                       first_voice_rowid=None):
+    db.execute("UPDATE planner_tasks SET status=?, updated_at=? WHERE id=?", (after, timestamp, task_id))
+    db.execute("""INSERT INTO task_events
+        (job_id,command_index,task_id,action,before_status,after_status,created_at,first_voice_rowid)
+        VALUES (?,?,?,?,?,?,?,?)""",
+        (operation_id,index,task_id,action,before,after,timestamp,first_voice_rowid))
+
+
+def task_changed_since(db, task_id, job_id):
+    return db.execute("""SELECT 1 FROM task_events e LEFT JOIN voice_jobs j ON j.id=e.job_id
+        WHERE e.task_id=? AND COALESCE(j.rowid,e.first_voice_rowid) >
+            (SELECT rowid FROM voice_jobs WHERE id=?) LIMIT 1""", (task_id, job_id)).fetchone()
+
+
 def eligible_tasks(db, job_id):
     # Старый запрос после повтора не должен выбирать дела, добавленные позднее.
     return [dict(row) for row in db.execute("""
         SELECT t.*, COALESCE((
-            SELECT e.after_status FROM task_events e JOIN voice_jobs event_job ON event_job.id=e.job_id
-            WHERE e.task_id=t.id AND event_job.rowid <= (SELECT rowid FROM voice_jobs WHERE id=?)
+            SELECT e.after_status FROM task_events e LEFT JOIN voice_jobs event_job ON event_job.id=e.job_id
+            WHERE e.task_id=t.id AND COALESCE(event_job.rowid,e.first_voice_rowid)
+                <= (SELECT rowid FROM voice_jobs WHERE id=?)
             ORDER BY e.rowid DESC LIMIT 1
-        ), t.status) AS selection_status
+        ), (SELECT e.before_status FROM task_events e WHERE e.task_id=t.id ORDER BY e.rowid LIMIT 1),
+           t.status) AS selection_status
         FROM planner_tasks t LEFT JOIN voice_jobs source ON source.id=t.source_job
         WHERE COALESCE(source.rowid,0) <= (SELECT rowid FROM voice_jobs WHERE id=?)
         ORDER BY t.rowid DESC
@@ -99,10 +117,7 @@ def apply_commands(db, batch, job, transcript):
             rows = [row for row in eligible_tasks(db, job["id"]) if row["selection_status"] == "pending"]
             changed_later = []
             for row in rows:
-                newer = db.execute("""
-                    SELECT 1 FROM task_events e JOIN voice_jobs j ON j.id=e.job_id
-                    WHERE e.task_id=? AND j.rowid > (SELECT rowid FROM voice_jobs WHERE id=?) LIMIT 1
-                """, (row["id"], job["id"])).fetchone()
+                newer = task_changed_since(db, row["id"], job["id"])
                 if newer or row["status"] != "pending":
                     changed_later.append(row)
             if changed_later:
@@ -110,12 +125,8 @@ def apply_commands(db, batch, job, transcript):
                 continue
             affected = []
             for row in rows:
-                db.execute("UPDATE planner_tasks SET status='deleted', updated_at=? WHERE id=?",
-                           (job["created_at"], row["id"]))
-                db.execute("""INSERT INTO task_events
-                    (job_id,command_index,task_id,action,before_status,after_status,created_at)
-                    VALUES (?,?,?,?,?,?,?)""",
-                    (job["id"],index,row["id"],command.action,"pending","deleted",job["created_at"]))
+                change_task_status(db, row["id"], "pending", "deleted", job["id"], index,
+                                   command.action, job["created_at"])
                 row["status"] = "deleted"
                 affected.append(task_view(row))
             results.append({"index": index, "action": command.action,
@@ -142,9 +153,9 @@ def apply_commands(db, batch, job, transcript):
                 after = "deleted"
             elif command.action == "restore_last":
                 history = db.execute("""
-                    SELECT e.task_id FROM task_events e JOIN voice_jobs event_job ON event_job.id=e.job_id
+                    SELECT e.task_id FROM task_events e LEFT JOIN voice_jobs event_job ON event_job.id=e.job_id
                     WHERE e.after_status='deleted'
-                      AND event_job.rowid <= (SELECT rowid FROM voice_jobs WHERE id=?)
+                      AND COALESCE(event_job.rowid,e.first_voice_rowid) <= (SELECT rowid FROM voice_jobs WHERE id=?)
                     ORDER BY e.rowid DESC
                 """, (job["id"],)).fetchall()
                 deleted = {row["id"]: row for row in rows if row["selection_status"] == "deleted"}
@@ -158,9 +169,11 @@ def apply_commands(db, batch, job, transcript):
                 if command.target_number is None and command.target_title is None:
                     clarify(index, command, "Укажите название или номер одного дела.")
                     continue
+                title = normalize(command.target_title) if command.target_title is not None else None
                 matches = [row for row in rows
                     if (command.target_number is None or row["number"] == command.target_number)
-                    and (command.target_title is None or normalize(row["title"]) == normalize(command.target_title))
+                    and (title is None or title in (
+                        normalize(row["title"]), normalize(strip_duplicate_time(row["title"], row["due_time"]))))
                     and (command.target_date is None or row["due_date"] == command.target_date)
                     and (command.target_time is None or row["due_time"] == command.target_time)]
                 allowed = {"delete": ("pending", "done"), "complete": ("pending",),
@@ -181,20 +194,12 @@ def apply_commands(db, batch, job, transcript):
                 results.append({"index": index, "action": command.action, "outcome": "unchanged",
                                 "task": task_view(row), "before_status": before, "after_status": after})
                 continue
-            newer = db.execute("""
-                SELECT 1 FROM task_events e JOIN voice_jobs j ON j.id=e.job_id
-                WHERE e.task_id=? AND j.rowid > (SELECT rowid FROM voice_jobs WHERE id=?) LIMIT 1
-            """, (task_id, job["id"])).fetchone()
+            newer = task_changed_since(db, task_id, job["id"])
             if newer:
                 clarify(index, command, "После этой записи дело уже менялось. Повторите команду новой записью.", [row])
                 continue
-            db.execute("UPDATE planner_tasks SET status=?, updated_at=? WHERE id=?",
-                       (after, job["created_at"], task_id))
             row["status"] = after
-        db.execute("""INSERT INTO task_events
-            (job_id,command_index,task_id,action,before_status,after_status,created_at)
-            VALUES (?,?,?,?,?,?,?)""",
-            (job["id"],index,task_id,command.action,before,after,job["created_at"]))
+        change_task_status(db, task_id, before, after, job["id"], index, command.action, job["created_at"])
         results.append({"index": index, "action": command.action, "outcome": "applied",
                         "task": task_view(row), "before_status": before, "after_status": after})
 

@@ -13,8 +13,8 @@ import hashlib
 import re
 from fastapi import FastAPI, HTTPException, Request, Response, Query
 from cloud import load_settings, YandexCloud
-from planner import Planner
-from display_table import render_table
+from planner import MOSCOW, Planner
+from display_table import ROWS_PER_PAGE, render_table, render_task_catalog
 from job_worker import process_jobs
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -177,14 +177,53 @@ def planner_json():
 
 
 @app.get("/display/frame.bin")
-def display_frame(page: int = Query(default=0, ge=0, le=9999)):
+def display_frame(page: int = Query(default=0, ge=0, le=9999),
+                  selected: int | None = Query(default=None, ge=0)):
+    snapshot = planner.snapshot(include_task_versions=selected is not None)
     try:
-        image, metadata = render_table(planner.snapshot(), page)
+        image, metadata = render_table(snapshot, page, selected)
     except RuntimeError as error:
         raise HTTPException(503, str(error)) from None
     data = image.tobytes()
-    return Response(data, media_type="application/octet-stream", headers={
-        "X-Frame-Revision": hashlib.sha256(data).hexdigest()[:16],
+    revision = hashlib.sha256(data)
+    headers = {
         "X-Page": str(metadata["page"]), "X-Pages": str(metadata["pages"]),
         "X-Task-Count": str(metadata["count"]),
-    })
+        "X-First-Task-Index": str(metadata["page"] * ROWS_PER_PAGE),
+    }
+    if "selected_index" in metadata:
+        task = snapshot["tasks"][metadata["selected_index"]]
+        headers.update({"X-Selected-Index": str(metadata["selected_index"]),
+                        "X-Selected-Task": task["id"], "X-Task-Version": str(task["event_version"])})
+        revision.update(f"{task['id']}:{task['event_version']}".encode("ascii"))
+    headers["X-Frame-Revision"] = revision.hexdigest()[:16]
+    return Response(data, media_type="application/octet-stream", headers=headers)
+
+
+@app.get("/display/tasks.bin")
+def display_tasks(request: Request):
+    snapshot = planner.snapshot(include_task_versions=True)
+    current_time = datetime.now(MOSCOW)
+    today = current_time.date().isoformat()
+    tasks = [task for task in snapshot["tasks"] if not task["due_date"] or task["due_date"] >= today]
+    needs_clarification = bool(snapshot["clarifications"])
+    revision = hashlib.sha256(json.dumps([tasks, needs_clarification], sort_keys=True).encode()).hexdigest()
+    headers = {"ETag": f'"vpl3-{revision}"', "Cache-Control": "no-cache",
+               "X-Planner-Time": str(int(current_time.timestamp()))}
+    if request.headers.get("if-none-match") == headers["ETag"]:
+        return Response(status_code=304, headers=headers)
+    try:
+        data = render_task_catalog(tasks, needs_clarification)
+    except RuntimeError as error:
+        raise HTTPException(503, str(error)) from None
+    return Response(data, media_type="application/octet-stream", headers=headers)
+
+
+@app.delete("/planner/tasks/{task_id}", status_code=204)
+def delete_selected_task(task_id: str, version: int = Query(ge=0, le=2**63 - 1),
+                         accept_deleted: bool = False):
+    if not re.fullmatch(r"[0-9a-f]{32}", task_id):
+        raise HTTPException(400, "Некорректный идентификатор дела.")
+    if not planner.delete_selected(task_id, version, accept_deleted):
+        raise HTTPException(409, "Список изменился. Выберите дело заново.")
+    return Response(status_code=204)

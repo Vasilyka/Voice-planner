@@ -1,7 +1,5 @@
 #pragma once
-#include <stddef.h>
 #include <string.h>
-#include "planner_client.h"
 
 enum class PlannerJobState { Invalid, Queued, Processing, Done, Failed, NeedsConfiguration };
 
@@ -25,16 +23,4 @@ inline PlannerJobState plannerJobState(const char* state) {
 inline bool validPlannerAck(const char* status, const char* id, const char* state) {
   return status && !strcmp(status, "ok") && validPlannerJobId(id) &&
          plannerJobState(state) != PlannerJobState::Invalid;
-}
-
-inline bool acceptPlannerEvent(const char* activeJob, const PlannerEvent& event, bool idleTableAllowed) {
-  if (activeJob && *activeJob) return !strcmp(activeJob, event.jobId);
-  return !event.jobId[0] && event.kind == PlannerEventKind::Table && idleTableAllowed;
-}
-
-template<class Stream>
-bool readPlannerFrame(Stream* stream, uint8_t* pixels) {
-  if (!stream || !pixels) return false;
-  stream->setTimeout(2500);
-  return stream->readBytes(pixels, PLANNER_FRAME_BYTES) == PLANNER_FRAME_BYTES;
 }
