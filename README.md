@@ -7,3 +7,5 @@ ESP32 выводит на e-paper семь дел на страницу. Без 
 - [Прошивка](firmware/voice_planner/)
 - [Сервер](server/)
 - [Схема и компоненты](hardware/README.md)
+
+<img src="hardware/voice-planner.png" alt="Собранный Voice-planner с таблицей дел на дисплее" width="360">
