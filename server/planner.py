@@ -4,13 +4,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 import json
+import re
 import sqlite3
 import tempfile
 import threading
 import time
 
 from cloud import CloudError
-from task_actions import apply_commands, change_task_status
+from task_actions import apply_commands, change_task_status, insert_task
 from task_models import strip_duplicate_time
 
 MOSCOW = timezone(timedelta(hours=3), "Europe/Moscow")
@@ -18,6 +19,24 @@ MOSCOW = timezone(timedelta(hours=3), "Europe/Moscow")
 
 def now():
     return datetime.now(MOSCOW).isoformat(timespec="seconds")
+
+
+def alice_question(transcript):
+    match = re.match(r'^\W*алиса(?!\w)(?:[\s,.:;!?«»"—–]|-(?=\s))*', transcript, re.IGNORECASE)
+    return transcript[match.end():].strip() if match else None
+
+
+def task_status_and_version(db, task_id):
+    return db.execute("""SELECT status, COALESCE(
+        (SELECT MAX(rowid) FROM task_events WHERE task_id=planner_tasks.id), 0
+    ) AS version FROM planner_tasks WHERE id=?""", (task_id,)).fetchone()
+
+
+def record_manual_change(db, task_id, before, after, action, operation_id, timestamp):
+    # Уже записанная голосовая команда не должна перезаписывать ручное изменение.
+    first_voice_rowid = db.execute("SELECT COALESCE(MAX(rowid),0)+1 FROM voice_jobs").fetchone()[0]
+    change_task_status(db, task_id, before, after, operation_id, 0, action, timestamp,
+                       first_voice_rowid=first_voice_rowid)
 
 
 def write_json(path, value):
@@ -169,14 +188,18 @@ class Planner:
             transcript = job["transcript"] or cloud.transcribe(self.recordings / job["file"])
             with self.connect() as db:
                 db.execute("UPDATE voice_jobs SET transcript=? WHERE id=?", (transcript, job["id"]))
-            catalog = self.command_catalog(job["id"])
-            batch = cloud.extract(transcript, job["created_at"], catalog)
+            question = alice_question(transcript)
+            result = {"schema_version": 2, "timezone": "Europe/Moscow",
+                      "recorded_at": job["created_at"], "transcript": transcript}
+            if question is None:
+                batch = cloud.extract(transcript, job["created_at"], self.command_catalog(job["id"]))
+            else:
+                result["answer"] = cloud.answer(question) if question else "После слова «Алиса» задай вопрос."
             with self.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
-                tasks, actions, clarifications = apply_commands(db, batch, job, transcript)
-                result = {"schema_version": 2, "timezone": "Europe/Moscow",
-                          "recorded_at": job["created_at"], "transcript": transcript,
-                          "tasks": tasks, "actions": actions, "clarifications": clarifications}
+                if question is None:
+                    tasks, actions, clarifications = apply_commands(db, batch, job, transcript)
+                    result.update(tasks=tasks, actions=actions, clarifications=clarifications)
                 finished_order = db.execute("SELECT COALESCE(MAX(finished_order),0)+1 FROM voice_jobs").fetchone()[0]
                 db.execute("UPDATE voice_jobs SET state='done', result=?, finished_order=? WHERE id=?",
                            (json.dumps(result, ensure_ascii=False), finished_order, job["id"]))
@@ -187,7 +210,8 @@ class Planner:
             return True
         try:
             write_json((self.recordings / job["file"]).with_suffix(".json"), result)
-            self.export()
+            if question is None:
+                self.export()
         except OSError:
             print("Не удалось обновить JSON-файл; данные сохранены в SQLite.", flush=True)
         return True
@@ -197,7 +221,10 @@ class Planner:
         with self.connect() as db:
             rows = db.execute("""
                 SELECT t.title,t.due_time FROM planner_tasks t LEFT JOIN voice_jobs source ON source.id=t.source_job
-                WHERE COALESCE(source.rowid,0) <= (SELECT rowid FROM voice_jobs WHERE id=?)
+                WHERE COALESCE(source.rowid, (
+                    SELECT first_voice_rowid FROM task_events
+                    WHERE task_id=t.id AND action='create' ORDER BY rowid LIMIT 1
+                ), 0) <= (SELECT rowid FROM voice_jobs WHERE id=?)
                 ORDER BY t.status='pending' DESC, t.rowid DESC LIMIT 200
             """, (job_id,)).fetchall()
         return list(dict.fromkeys(strip_duplicate_time(row["title"], row["due_time"]) for row in rows))
@@ -205,23 +232,64 @@ class Planner:
     def delete_selected(self, task_id, version, accept_deleted=False):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            task = db.execute("SELECT status FROM planner_tasks WHERE id=?", (task_id,)).fetchone()
+            task = task_status_and_version(db, task_id)
             if task and task["status"] == "deleted" and accept_deleted:
                 return True
-            current_version = db.execute(
-                "SELECT COALESCE(MAX(rowid),0) FROM task_events WHERE task_id=?", (task_id,)
-            ).fetchone()[0]
-            if not task or task["status"] != "pending" or current_version != version:
+            if not task or task["status"] != "pending" or task["version"] != version:
                 return False
-            # Записи, принятые до нажатия кнопки, не могут отменить это изменение.
-            first_voice_rowid = db.execute("SELECT COALESCE(MAX(rowid),0)+1 FROM voice_jobs").fetchone()[0]
-            change_task_status(db, task_id, "pending", "deleted", uuid4().hex, 0, "delete", now(),
-                               first_voice_rowid=first_voice_rowid)
+            record_manual_change(db, task_id, "pending", "deleted", "delete", uuid4().hex, now())
+        self.export_after_change()
+        return True
+
+    def create_calendar_task(self, details):
+        task_id, operation_id = uuid4().hex, uuid4().hex
+        timestamp = now()
+        needs_clarification = details.needs_clarification or bool(details.due_time and not details.due_date)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            insert_task(db, details, task_id, operation_id, 0, timestamp, needs_clarification)
+            record_manual_change(db, task_id, None, "pending", "create", operation_id, timestamp)
+        self.export_after_change()
+
+    def edit_calendar_task(self, task_id, version, details):
+        needs_clarification = details.needs_clarification or bool(details.due_time and not details.due_date)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            task = task_status_and_version(db, task_id)
+            if not task or task["status"] == "deleted" or task["version"] != version:
+                return False
+            db.execute("""UPDATE planner_tasks SET title=?, due_date=?, due_time=?, priority=?,
+                needs_clarification=?, note=? WHERE id=?""",
+                (details.title, details.due_date, details.due_time, details.priority,
+                 int(needs_clarification), details.note, task_id))
+            record_manual_change(db, task_id, task["status"], task["status"], "edit", uuid4().hex, now())
+        self.export_after_change()
+        return True
+
+    def set_calendar_task_status(self, task_id, version, status):
+        transitions = {
+            ("pending", "done"): "complete",
+            ("done", "pending"): "restore",
+            ("pending", "deleted"): "delete",
+            ("done", "deleted"): "delete",
+        }
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            task = task_status_and_version(db, task_id)
+            if not task or task["version"] != version:
+                return False
+            action = transitions.get((task["status"], status))
+            if not action:
+                return task["status"] == status
+            record_manual_change(db, task_id, task["status"], status, action, uuid4().hex, now())
+        self.export_after_change()
+        return True
+
+    def export_after_change(self):
         try:
             self.export()
         except OSError:
             print("Не удалось обновить JSON-файл; данные сохранены в SQLite.", flush=True)
-        return True
 
     def snapshot(self, include_task_versions=False):
         with self.connect() as db:
@@ -229,7 +297,9 @@ class Planner:
                               if include_task_versions else "")
             rows = db.execute(f"""SELECT t.*{version_column} FROM planner_tasks t ORDER BY
                 due_date IS NULL, due_date, due_time IS NULL, due_time, created_at, position, number""").fetchall()
-            latest = db.execute("SELECT result FROM voice_jobs WHERE state='done' ORDER BY finished_order DESC,rowid DESC LIMIT 1").fetchone()
+            latest = db.execute("""SELECT result FROM voice_jobs
+                WHERE state='done' AND json_extract(result,'$.answer') IS NULL
+                ORDER BY finished_order DESC,rowid DESC LIMIT 1""").fetchone()
         tasks, archived = [], []
         for row in rows:
             task = dict(row)

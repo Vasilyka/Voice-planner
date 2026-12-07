@@ -65,6 +65,15 @@ def task_view(row):
     return {key: row[key] for key in ("id", "number", "title", "due_date", "due_time", "status")}
 
 
+def insert_task(db, task, task_id, source_id, position, timestamp, needs_clarification=False):
+    number = db.execute("SELECT COALESCE(MAX(number),0)+1 FROM planner_tasks").fetchone()[0]
+    db.execute("""INSERT INTO planner_tasks
+        (id,source_job,position,title,due_date,due_time,priority,needs_clarification,
+         note,created_at,status,number,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (task_id, source_id, position, task.title, task.due_date, task.due_time, task.priority,
+         int(needs_clarification), task.note, timestamp, "pending", number, timestamp))
+
+
 def change_task_status(db, task_id, before, after, operation_id, index, action, timestamp,
                        first_voice_rowid=None):
     db.execute("UPDATE planner_tasks SET status=?, updated_at=? WHERE id=?", (after, timestamp, task_id))
@@ -91,7 +100,10 @@ def eligible_tasks(db, job_id):
         ), (SELECT e.before_status FROM task_events e WHERE e.task_id=t.id ORDER BY e.rowid LIMIT 1),
            t.status) AS selection_status
         FROM planner_tasks t LEFT JOIN voice_jobs source ON source.id=t.source_job
-        WHERE COALESCE(source.rowid,0) <= (SELECT rowid FROM voice_jobs WHERE id=?)
+        WHERE COALESCE(source.rowid, (
+            SELECT first_voice_rowid FROM task_events
+            WHERE task_id=t.id AND action='create' ORDER BY rowid LIMIT 1
+        ), 0) <= (SELECT rowid FROM voice_jobs WHERE id=?)
         ORDER BY t.rowid DESC
     """, (job_id, job_id))]
 
@@ -134,15 +146,9 @@ def apply_commands(db, batch, job, transcript):
                             "tasks": affected, "before_status": "pending", "after_status": "deleted"})
             continue
         if command.action == "create":
-            task = command.task.model_dump()
+            task = command.task
             task_id = uuid5(NAMESPACE_URL, job["id"] + ":" + str(index)).hex
-            number = db.execute("SELECT COALESCE(MAX(number),0)+1 FROM planner_tasks").fetchone()[0]
-            db.execute("""INSERT INTO planner_tasks
-                (id,source_job,position,title,due_date,due_time,priority,needs_clarification,
-                 note,created_at,status,number,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (task_id,job["id"],index,task["title"],task["due_date"],task["due_time"],
-                 task["priority"],int(task["needs_clarification"]),task["note"],job["created_at"],
-                 "pending",number,job["created_at"]))
+            insert_task(db, task, task_id, job["id"], index, job["created_at"], task.needs_clarification)
             created_ids.append(task_id)
             before, after = None, "pending"
             row = dict(db.execute("SELECT * FROM planner_tasks WHERE id=?", (task_id,)).fetchone())

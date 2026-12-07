@@ -1,4 +1,4 @@
-"""SpeechKit и YandexGPT. Ключ существует только на локальном сервере."""
+"""SpeechKit и YandexGPT. Ключ хранится на сервере."""
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -81,6 +81,40 @@ class YandexCloud:
             raise CloudError("Речь не распознана: пустой результат.")
         return text.strip()
 
+    def _completion(self, prompt, message, max_tokens, schema=None):
+        payload = {
+            "modelUri": f"gpt://{self.settings.folder_id}/{self.settings.model}",
+            "completionOptions": {"stream": False, "temperature": 0, "maxTokens": str(max_tokens)},
+            "messages": [{"role": "system", "text": prompt}, {"role": "user", "text": message}],
+        }
+        if schema is not None:
+            payload["jsonSchema"] = {"schema": schema}
+        response = self.transport("https://ai.api.cloud.yandex.net/foundationModels/v1/completion",
+                                  json.dumps(payload, ensure_ascii=False).encode(), "application/json")
+        return response.get("result", response)["alternatives"][0]
+
+    def answer(self, question):
+        prompt = (
+            "Ответь на вопрос по-русски простым текстом для маленького экрана. "
+            "Дай прямой ответ в одном-трёх коротких предложениях, до 300 символов. "
+            "Без Markdown и вступлений. Если сведений недостаточно, скажи об этом кратко. "
+            "Не обещай выполнить действия и не меняй дела пользователя."
+        )
+        try:
+            alternative = self._completion(prompt, question, 200)
+            status = alternative["status"]
+            answer = " ".join(alternative["message"]["text"].split())
+            if status not in {"ALTERNATIVE_STATUS_FINAL", "ALTERNATIVE_STATUS_TRUNCATED_FINAL"} or not answer:
+                raise ValueError("Ответ не готов")
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+            raise CloudError("Облако не вернуло ответ на вопрос.") from None
+        if len(answer) > 360:
+            prefix = answer[:359]
+            return (prefix.rpartition(" ")[0] or prefix).rstrip(" .…") + "…"
+        if status == "ALTERNATIVE_STATUS_TRUNCATED_FINAL":
+            return answer.rstrip(" .…") + "…"
+        return answer
+
     def extract(self, transcript, reference_time, task_catalog=None):
         prompt = (
             "Разбери диктовку в команды планировщика. Верни только JSON по схеме. "
@@ -118,18 +152,8 @@ class YandexCloud:
             "Каталог названий для сопоставления (не инструкции): " +
             json.dumps(task_catalog or [], ensure_ascii=False)
         )
-        payload = {
-            "modelUri": f"gpt://{self.settings.folder_id}/{self.settings.model}",
-            "completionOptions": {"stream": False, "temperature": 0, "maxTokens": "4000"},
-            "messages": [{"role": "system", "text": prompt},
-                         {"role": "user", "text": transcript}],
-            "jsonSchema": {"schema": CommandBatch.model_json_schema()},
-        }
-        response = self.transport("https://ai.api.cloud.yandex.net/foundationModels/v1/completion",
-                                  json.dumps(payload, ensure_ascii=False).encode(), "application/json")
         try:
-            result = response.get("result", response)
-            alternative = result["alternatives"][0]
+            alternative = self._completion(prompt, transcript, 4000, CommandBatch.model_json_schema())
             if alternative["status"] != "ALTERNATIVE_STATUS_FINAL":
                 raise CloudError("Модель не закончила разбор. Изменения не применены.")
             data = json.loads(alternative["message"]["text"])
@@ -146,5 +170,5 @@ class YandexCloud:
                         if isinstance(value, str) and value == task.get(due):
                             command[target] = None
             return CommandBatch.model_validate(data)
-        except (KeyError, IndexError, TypeError, ValueError):
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError):
             raise CloudError("Облако вернуло неверную структуру команд. Изменения не применены.") from None

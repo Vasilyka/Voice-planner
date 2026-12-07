@@ -25,13 +25,12 @@ def strip_duplicate_time(title, due_time):
     return cleaned if cleaned.strip(" ,—–-.:;!?()") else title
 
 
-class TaskDraft(BaseModel):
+class TaskDetails(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     title: str = Field(min_length=1, max_length=120)
     due_date: str | None
     due_time: str | None
     priority: Literal["low", "normal", "high"]
-    needs_clarification: bool
     note: str = Field(max_length=240)
 
     @field_validator("due_date")
@@ -50,6 +49,10 @@ class TaskDraft(BaseModel):
                 raise ValueError("Нужно время HH:MM")
         return value
 
+
+class TaskDraft(TaskDetails):
+    needs_clarification: bool
+
     @model_validator(mode="after")
     def ambiguous_time(self):
         self.title = strip_duplicate_time(self.title, self.due_time)
@@ -57,6 +60,14 @@ class TaskDraft(BaseModel):
             self.needs_clarification = True
             self.note = (self.note + " Уточнить дату для указанного времени.").strip()[:240]
         return self
+
+
+class CalendarTaskDetails(TaskDetails):
+    needs_clarification: bool = False
+
+
+class CalendarStatus(BaseModel):
+    status: Literal["pending", "done", "deleted"]
 
 
 class TaskBatch(BaseModel):

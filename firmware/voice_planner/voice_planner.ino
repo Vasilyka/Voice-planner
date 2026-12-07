@@ -125,7 +125,7 @@ bool setupMicrophone() {
     return false;
   }
   return true;
-}
+}     
 
 bool allocateAudio() {
   pcmCapacity = SAMPLE_RATE * 2 * MAX_SECONDS;
@@ -156,7 +156,7 @@ bool allocateAudio() {
 }
 
 void beginRecording() {
-  if (!storageReady || unsavedAudio || !canSaveRecording(WAV_HEADER_BYTES + pcmCapacity)) {
+  if (!storageReady || unsavedAudio || !canSaveRecording(WAV_HEADER_BYTES + pcmCapacity)) {  // доступность хранилища и место
     updateScreen(ScreenState::Error, !storageReady ? "STORAGE FAILED" :
                  unsavedAudio ? "RECORDING NOT SAVED" : "STORAGE FULL");
     return;
@@ -179,15 +179,15 @@ void beginRecording() {
 }
 
 bool saveAudioToQueue() {
-  makeWavHeader(wavBuffer, static_cast<uint32_t>(pcmBytes), SAMPLE_RATE);
+  makeWavHeader(wavBuffer, static_cast<uint32_t>(pcmBytes), SAMPLE_RATE);  // дописывает заголовок и передаёт всё в хранилище
   unsavedAudio = !saveRecording(wavBuffer, WAV_HEADER_BYTES + pcmBytes);
-  if (unsavedAudio) {
+  if (unsavedAudio) {                  // Если файл не сохранён, оставляет звук в RAM
     Serial.println("Запись осталась в RAM. Команда r повторяет сохранение.");
     updateScreen(ScreenState::Error, "RECORDING NOT SAVED");
     return false;
   }
   Serial.println("Запись сохранена во флеш-памяти и ждёт отправки.");
-  wakePlannerClient();
+  wakePlannerClient();   // будим сетевую задачу
   return true;
 }
 
@@ -198,20 +198,20 @@ void finishRecording(bool sendAudio) {
   setLed(false);
   Serial.printf("Записано %.2f с, пик: %d/32768, отсчётов с клиппингом: %u\n",
                 pcmBytes / (SAMPLE_RATE * 2.0), peak, static_cast<unsigned>(clippedSamples));
-  if (!sendAudio) {
+  if (!sendAudio) {  // выйти если ошибка
     updateScreen(ScreenState::Error, "I2S READ");
     return;
   }
-  if (pcmBytes < SAMPLE_RATE * 2 / 5) {
+  if (pcmBytes < SAMPLE_RATE * 2 / 5) {   // выйти если меньше 0,2 с (6400 байт)
     updateScreen(ScreenState::Error, "TOO SHORT");
     return;
   }
   if (peak == 0) Serial.println("В записи нули: проверь питание, SD и L/R микрофона.");
-  if (saveAudioToQueue()) showOfflinePlanner(true);
+  if (saveAudioToQueue()) showOfflinePlanner(true); // сохраняем
 }
 
 bool canBrowseTasks() {
-  return !recording && screenState != ScreenState::Error;
+  return !recording && screenState != ScreenState::Error && screenState != ScreenState::Answer;
 }
 
 bool tableIsVisible() {
@@ -248,30 +248,37 @@ void pollButtons() {
   const bool previousPressed = previousButton.poll(PREVIOUS_BUTTON_PIN, now) && previousButton.pressed;
   const bool nextPressed = nextButton.poll(NEXT_BUTTON_PIN, now) && nextButton.pressed;
 
+  if (screenState == ScreenState::Answer) {       // закрыть ответ Алисы
+    if ((mainChanged && mainButton.pressed) || previousPressed || nextPressed) {
+      mainPressHandled = true;
+      showOfflinePlanner(true);
+    }
+    return;
+  }
   if (mainChanged && mainButton.pressed) {
     mainPressedAt = now;
     mainPressHandled = waitForRelease;
     tableAtPress = tableIsVisible() ? tableVersion : 0;
   }
   if (screenState == ScreenState::Error) mainPressHandled = true;
-  if (mainButton.pressed && mainButton.raw && !mainPressHandled && now - mainPressedAt >= HOLD_MS) {
-    if (plannerView.selection >= 0) {
+  if (mainButton.pressed && mainButton.raw && !mainPressHandled && now - mainPressedAt >= HOLD_MS) {    // Проверка удержания
+    if (plannerView.selection >= 0) {   // если выделение, то выход удержанием
       plannerView.selection = -1;
       mainPressHandled = true;
       showOfflinePlanner(false);
-    } else {
+    } else {                           // если нет, то запись
       mainPressHandled = true;
       if (ready) beginRecording();
     }
   }
-  if (mainChanged && !mainButton.pressed) {
+  if (mainChanged && !mainButton.pressed) {   // при подтвержд. отпускании заканчивает запись или переходит в выделение
     if (recording) finishRecording(true);
     else if (!mainPressHandled && !waitForRelease && now - mainPressedAt < HOLD_MS) handleShortPress();
     return;
   }
   if (!mainButton.raw && !mainButton.pressed && now - mainButton.changedAt >= DEBOUNCE_MS)
     waitForRelease = false;
-  if (!mainButton.raw && !mainButton.pressed && canBrowseTasks()) {
+  if (!mainButton.raw && !mainButton.pressed && canBrowseTasks()) {  // передача сигнала боковыми кнопками
     if (previousPressed) movePlanner(-1);
     else if (nextPressed) movePlanner(1);
   }
@@ -366,12 +373,22 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(ssid, password);
+#ifdef PLANNER_HTTPS_ENABLED
+  if (storageReady && !beginPlannerClient(serverUrl, plannerCaCertificate, plannerDeviceToken))
+#else
   if (storageReady && !beginPlannerClient(serverUrl))
+#endif
     Serial.println("Синхронизация недоступна. Проверь URL и память ESP32.");
 }
 
 void handleOfflineEvents() {
-  if (recording || mainButton.pressed || screenState == ScreenState::Error) return;
+  if (recording || mainButton.pressed || screenState == ScreenState::Error ||
+      screenState == ScreenState::Answer) return;
+  if (takePlannerAnswer(plannerPixels)) {
+    screenState = ScreenState::Answer;
+    showAnswer(plannerPixels);
+    return;
+  }
   if (const char* failure = takePlannerError()) {
     updateScreen(ScreenState::Error, failure);
     return;
@@ -392,7 +409,7 @@ void loop() {
   while (Serial.available()) {
     const char command = Serial.read();
     if ((command == 'n' || command == 'N') && canBrowseTasks()) movePlanner(1);
-    if ((command == 'r' || command == 'R') && !recording && screenState != ScreenState::Error) {
+    if ((command == 'r' || command == 'R') && canBrowseTasks()) {
       if (unsavedAudio && saveAudioToQueue()) showOfflinePlanner(true);
       wakePlannerClient();
     }

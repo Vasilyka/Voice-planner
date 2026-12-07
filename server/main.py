@@ -5,6 +5,7 @@ from pathlib import Path
 from uuid import uuid4
 import io
 import json
+import os
 import sqlite3
 import wave
 
@@ -12,15 +13,21 @@ import asyncio
 import hashlib
 import re
 from fastapi import FastAPI, HTTPException, Request, Response, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from access import load_access_settings, require_access
 from cloud import load_settings, YandexCloud
 from planner import MOSCOW, Planner
-from display_table import ROWS_PER_PAGE, render_table, render_task_catalog
+from display_table import ROWS_PER_PAGE, render_answer, render_table, render_task_catalog
 from job_worker import process_jobs
+from task_models import CalendarStatus, CalendarTaskDetails
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "tasks.db"
-RECORDINGS_DIR = BASE_DIR / "recordings"
-planner = Planner(BASE_DIR)
+WEB_DIR = BASE_DIR / "web"
+DATA_DIR = Path(os.environ.get("PLANNER_DATA_DIR") or BASE_DIR).expanduser()
+RECORDINGS_DIR = DATA_DIR / "recordings"
+planner = Planner(DATA_DIR)
+access_settings = load_access_settings()
 cloud_settings = load_settings()
 cloud = YandexCloud(cloud_settings)
 
@@ -41,6 +48,7 @@ def init_db():
 
 @asynccontextmanager
 async def lifespan(app):
+    planner.base.mkdir(parents=True, exist_ok=True)
     init_db()
     RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
     planner.initialize()
@@ -58,10 +66,56 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan)
+app.mount("/web", StaticFiles(directory=WEB_DIR), name="web")
+
+
+if access_settings:
+    @app.middleware("http")
+    async def protect_hosted_planner(request: Request, call_next):
+        rejection = require_access(request, access_settings)
+        response = rejection if rejection is not None else await call_next(request)
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["X-Frame-Options"] = "DENY"
+        return response
+
+
+@app.get("/", include_in_schema=False)
+def calendar_page():
+    return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/calendar")
+def calendar_data(response: Response):
+    snapshot = planner.snapshot(include_task_versions=True)
+    tasks = snapshot["tasks"] + [task for task in snapshot["archived_tasks"] if task["status"] == "done"]
+    response.headers["Cache-Control"] = "no-store"
+    return {"today": datetime.now(MOSCOW).date().isoformat(), "tasks": tasks}
+
+
+@app.post("/api/calendar/tasks", status_code=201)
+def create_calendar_task(details: CalendarTaskDetails):
+    planner.create_calendar_task(details)
+    return Response(status_code=201)
+
+
+@app.put("/api/calendar/tasks/{task_id}", status_code=204)
+def edit_calendar_task(task_id: str, details: CalendarTaskDetails, version: int = Query(ge=0, le=2**63 - 1)):
+    if not planner.edit_calendar_task(task_id, version, details):
+        raise HTTPException(409, "Дело уже изменилось. Откройте его заново.")
+    return Response(status_code=204)
+
+
+@app.patch("/api/calendar/tasks/{task_id}/status", status_code=204)
+def set_calendar_task_status(task_id: str, change: CalendarStatus, version: int = Query(ge=0, le=2**63 - 1)):
+    if not planner.set_calendar_task_status(task_id, version, change.status):
+        raise HTTPException(409, "Дело уже изменилось. Обновите календарь.")
+    return Response(status_code=204)
 
 
 @app.get("/health")
 def health():
+    if access_settings:
+        return {"status": "ok"}
     return {"status": "ok", "audio": "WAV PCM16 mono 16000 Hz",
             "cloud_configured": cloud_settings.configured,
             "worker_running": hasattr(app.state, "worker") and not app.state.worker.done()}
@@ -158,8 +212,23 @@ def job_status(job_id: str, compact: bool = False):
     if job is None:
         raise HTTPException(404, "Запись не найдена.")
     if compact:
-        return {"id": job["id"], "state": job["state"], "error": job["error"]}
+        status = {"id": job["id"], "state": job["state"], "error": job["error"]}
+        if job["state"] == "done" and (job["result"] or {}).get("answer"):
+            status["has_answer"] = True
+        return status
     return job
+
+
+@app.get("/jobs/{job_id}/answer.bin")
+def answer_frame(job_id: str):
+    job = planner.job(job_id)
+    answer = (job["result"] or {}).get("answer") if job and job["state"] == "done" else None
+    if not answer:
+        raise HTTPException(404, "Ответ не найден.")
+    try:
+        return Response(render_answer(answer), media_type="application/octet-stream")
+    except RuntimeError as error:
+        raise HTTPException(503, str(error)) from None
 
 
 @app.post("/jobs/{job_id}/retry")

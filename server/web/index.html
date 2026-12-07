@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f5ee">
+  <title>Голосовой планировщик</title>
+  <link rel="stylesheet" href="/web/calendar.css">
+  <script src="/web/calendar.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-content">
+      <a class="brand" href="/" aria-label="Голосовой планировщик — сегодня">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+        <span>Голосовой планировщик</span>
+      </a>
+      <button class="button primary" id="new-task" type="button"><span aria-hidden="true">＋</span> Новое дело</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Навигация по календарю">
+      <section class="month-panel" aria-label="Месяц">
+        <div class="month-header">
+          <h2 id="month-label"></h2>
+          <div class="button-group">
+            <button type="button" class="icon-button" id="prev-month" aria-label="Предыдущий месяц">‹</button>
+            <button type="button" class="icon-button" id="next-month" aria-label="Следующий месяц">›</button>
+          </div>
+        </div>
+        <div class="month-grid weekdays" aria-hidden="true">
+          <span>Пн</span><span>Вт</span><span>Ср</span><span>Чт</span><span>Пт</span><span>Сб</span><span>Вс</span>
+        </div>
+        <div class="month-grid" id="month-days"></div>
+      </section>
+      <button type="button" id="undated" class="undated-button" aria-pressed="false">
+        <span class="undated-icon" aria-hidden="true"></span>
+        <span>Дела без даты</span>
+        <span class="count" id="undated-count"></span>
+      </button>
+    </aside>
+
+    <main>
+      <div class="day-header">
+        <div>
+          <p class="eyebrow" id="day-context">Календарь на день</p>
+          <h1 id="day-label" tabindex="-1">Календарь</h1>
+          <p class="day-summary" id="day-summary"></p>
+        </div>
+        <div class="day-controls" aria-label="Выбор дня">
+          <button type="button" class="button today" id="today">Сегодня</button>
+          <div class="button-group day-arrows">
+            <button type="button" class="icon-button" id="prev-day" aria-label="Предыдущий день">‹</button>
+            <button type="button" class="icon-button" id="next-day" aria-label="Следующий день">›</button>
+          </div>
+        </div>
+      </div>
+      <div id="connection" class="connection" role="status" hidden>
+        <span id="connection-message"></span><button type="button" class="button" id="reload">Обновить</button>
+      </div>
+      <section class="schedule" id="schedule" aria-label="Расписание">
+        <p class="empty-message">Загрузка календаря…</p>
+      </section>
+      <p class="timezone" id="timezone">Время московское · UTC+3</p>
+    </main>
+  </div>
+  <div class="toast" id="toast" role="status"></div>
+
+  <dialog id="task-dialog" aria-labelledby="dialog-title">
+    <form id="task-form">
+      <header class="dialog-header">
+        <h2 id="dialog-title">Новое дело</h2>
+        <button type="button" class="icon-button close-dialog" aria-label="Закрыть">×</button>
+      </header>
+      <label>Название <input name="title" type="text" maxlength="120" required autofocus></label>
+      <div class="form-row">
+        <label>Дата <input name="due_date" type="date" min="0001-01-01" max="9999-12-31"></label>
+        <label>Время <input name="due_time" type="time"></label>
+      </div>
+      <label>Приоритет
+        <select name="priority">
+          <option value="normal">Обычный</option>
+          <option value="high">Высокий</option>
+          <option value="low">Низкий</option>
+        </select>
+      </label>
+      <label>Заметка <textarea name="note" rows="2" maxlength="240"></textarea></label>
+      <label class="checkbox-label" id="clarification-label" hidden>
+        <input name="needs_clarification" type="checkbox"> Требует уточнения
+      </label>
+      <p class="form-error" id="form-error" role="alert" hidden></p>
+      <footer class="dialog-actions">
+        <button type="button" class="button close-dialog">Отмена</button>
+        <button type="submit" class="button primary" id="save-task">Сохранить</button>
+      </footer>
+    </form>
+  </dialog>
+</body>
+</html>

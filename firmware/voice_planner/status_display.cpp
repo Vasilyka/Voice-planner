@@ -56,8 +56,8 @@ RefreshMode chooseRefresh(const StatusFrame& status, bool initialized,
       !isRecordingState(status.state) && status.state != ScreenState::Sending && status.state != ScreenState::Processing)
     return RefreshMode::Full;
   if (partialUpdates < MAX_PARTIAL_UPDATES) return RefreshMode::Partial;
-  return status.state == ScreenState::Tasks || status.state == ScreenState::Error ? RefreshMode::Full
-                                                                                : RefreshMode::Skip;
+  const bool reading = status.state == ScreenState::Tasks || status.state == ScreenState::Answer;
+  return reading || status.state == ScreenState::Error ? RefreshMode::Full : RefreshMode::Skip;
 }
 
 // Шрифт 5 x 7. Каждый байт - столбец, младший бит - верхний пиксель.
@@ -272,7 +272,7 @@ bool drawStatus(const StatusFrame& status) {
     "READY", "RECORDING", "BUFFER FULL", "SENDING", "ERROR", "PROCESSING", "TASKS"
   };
   memset(image, 0xFF, sizeof(image));
-  if (status.state == ScreenState::Tasks) {
+  if (status.state == ScreenState::Tasks || status.state == ScreenState::Answer) {
     if (status.tableVersion) {
       xSemaphoreTake(tableMutex, portMAX_DELAY);
       if (status.tableVersion != tableVersion) {
@@ -289,7 +289,7 @@ bool drawStatus(const StatusFrame& status) {
       centeredText(170, "NO TASK DATA");
       fillRect(0, 370, WIDTH, 1);
     }
-    drawPlannerFooter(status.indicators);
+    if (status.state == ScreenState::Tasks) drawPlannerFooter(status.indicators);
     return true;
   }
   frame(0, 0, WIDTH, HEIGHT);
@@ -370,6 +370,20 @@ void enqueueStatus(ScreenState state, const char* detail, uint32_t limitSeconds,
   frame.indicators = indicators;
   xQueueOverwrite(statusQueue, &frame);
 }
+
+uint32_t enqueueBitmap(ScreenState state, const uint8_t* pixels, const PlannerIndicators& indicators) {
+  if (!statusQueue) return 0;
+  uint32_t version = 0;
+  if (pixels) {
+    xSemaphoreTake(tableMutex, portMAX_DELAY);
+    memcpy(tableImage, pixels, BUFFER_SIZE);
+    if (++tableVersion == 0) ++tableVersion;
+    version = tableVersion;
+    xSemaphoreGive(tableMutex);
+  }
+  enqueueStatus(state, "", 0, version, indicators);
+  return version;
+}
 }  // namespace
 
 bool beginStatusDisplay() {
@@ -402,18 +416,11 @@ void notifyRecordingFinished() {
 }
 
 uint32_t showTaskTable(const uint8_t* pixels, const PlannerIndicators& indicators) {
-  if (!statusQueue) return 0;
-  if (!pixels) {
-    enqueueStatus(ScreenState::Tasks, "", 0, 0, indicators);
-    return 0;
-  }
-  xSemaphoreTake(tableMutex, portMAX_DELAY);
-  memcpy(tableImage, pixels, BUFFER_SIZE);
-  if (++tableVersion == 0) ++tableVersion;
-  const uint32_t version = tableVersion;
-  xSemaphoreGive(tableMutex);
-  enqueueStatus(ScreenState::Tasks, "", 0, version, indicators);
-  return version;
+  return enqueueBitmap(ScreenState::Tasks, pixels, indicators);
+}
+
+void showAnswer(const uint8_t* pixels) {
+  enqueueBitmap(ScreenState::Answer, pixels, {});
 }
 
 uint32_t displayedTaskTable() {

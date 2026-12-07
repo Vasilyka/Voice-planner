@@ -94,6 +94,17 @@ def render_task_catalog(tasks, needs_clarification=False):
     return bytes(data)
 
 
+def render_answer(answer):
+    image = Image.new("1", (WIDTH, HEIGHT), 1)
+    draw = ImageDraw.Draw(image)
+    heading, font = get_font(19), get_font(15)
+    draw.text((10, 9), "АЛИСА", font=heading, fill=0)
+    draw.line((10, 38, WIDTH - 11, 38), fill=0)
+    for row, line in enumerate(wrap_text(draw, answer, font, WIDTH - 20, lines=16)):
+        draw.text((10, 49 + row * 20), line, font=font, fill=0)
+    return image.tobytes()
+
+
 def render_table(snapshot, page=0, selected=None):
     tasks = snapshot["tasks"]
     pages = max(1, (len(tasks) + ROWS_PER_PAGE - 1) // ROWS_PER_PAGE)
