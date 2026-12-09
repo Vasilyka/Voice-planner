@@ -5,6 +5,7 @@
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <string.h>
@@ -29,15 +30,38 @@ constexpr uint32_t OUTBOX_SYNC_MS = 2000;
 constexpr uint8_t MAX_ANSWER_ATTEMPTS = 3;
 constexpr time_t MIN_TLS_TIME = 1704067200;  // 01.01.2024 UTC.
 
+class PlannerSecureClient final : public WiFiClientSecure {
+  const bool paceUpload;
+
+public:
+  explicit PlannerSecureClient(bool paceUpload) : paceUpload(paceUpload) {}
+
+  size_t write(const uint8_t* bytes, size_t size) override {
+    if (!paceUpload || size <= 512) return WiFiClientSecure::write(bytes, size);
+
+    size_t sent = 0;
+    while (sent < size) {
+      const size_t count = std::min<size_t>(1024, size - sent);
+      const size_t written = WiFiClientSecure::write(bytes + sent, count);
+      sent += written;
+      if (written != count) break;
+      // Даём TCP освободить буфер между порциями записи.
+      delay(12);
+    }
+    return sent;
+  }
+};
+
 class PlannerRequest {
   std::unique_ptr<WiFiClient> client;
 
 public:
   HTTPClient http;
 
-  bool begin(const String& url, int32_t connectTimeout, uint16_t readTimeout) {
+  bool begin(const String& url, int32_t connectTimeout, uint16_t readTimeout,
+             bool paceUpload = false) {
     if (trustedCa) {
-      auto secure = std::make_unique<WiFiClientSecure>();
+      auto secure = std::make_unique<PlannerSecureClient>(paceUpload);
       secure->setCACert(trustedCa);
       secure->setHandshakeTimeout(12);
       client = std::move(secure);
@@ -112,15 +136,22 @@ PlannerJobState uploadRecording(const PendingOperation& operation, String& jobId
   File file = openPendingRecording(operation);
   if (!file) return PlannerJobState::Invalid;
   PlannerRequest request;
-  if (!request.begin(uploadUrl, 3500, 15000)) return PlannerJobState::Invalid;
+  if (!request.begin(uploadUrl, 5000, 18000, true)) return PlannerJobState::Invalid;
   HTTPClient& http = request.http;
   http.addHeader("Content-Type", "audio/wav");
   http.addHeader("X-Recording-Id", operation.task.id);
+  const size_t size = file.size();
+  std::unique_ptr<uint8_t, decltype(&free)> payload(
+      trustedCa && size ? static_cast<uint8_t*>(ps_malloc(size)) : nullptr, free);
+  if (payload && file.read(payload.get(), size) != size) {
+    Serial.println("Не удалось прочитать WAV из очереди.");
+    return PlannerJobState::Invalid;
+  }
   uploading.store(true);
-  const int code = http.sendRequest("POST", &file, file.size());
+  const int code = payload ? http.POST(payload.get(), size) : http.sendRequest("POST", &file, size);
   uploading.store(false);
   serverOnline.store(code == 200);
-  Serial.printf("Отправка WAV из очереди: HTTP %d\n", code);
+  Serial.printf("Отправка WAV из очереди: HTTP %d, %u байт\n", code, static_cast<unsigned>(size));
   if (code != 200) return PlannerJobState::Invalid;
   cJSON* json = cJSON_Parse(http.getString().c_str());
   const char* id = field(json, "job_id");
@@ -212,7 +243,7 @@ void clientTask(void*) {
       }
       continue;
     }
-    if (connected && !notified && millis() - lastRequest < interval) continue;
+    if (connected && !notified && millis() - lastRequest < interval) continue;  // Уведомление позволяет опросить раньше
     connected = true;
     lastRequest = millis();
 
@@ -226,7 +257,7 @@ void clientTask(void*) {
     if (!operationDone) {
       if (operation.kind == OperationKind::Recording) {
         bool hasAnswer = false;
-        const bool sentNow = jobId.isEmpty();
+        const bool sentNow = jobId.isEmpty();  // Без ID отправляем WAV, с ID опрашиваем задание.
         const auto state = sentNow ? uploadRecording(operation, jobId) : pollRecording(jobId, hasAnswer);
         // Повторная отправка может сразу вернуть done. Результат всё равно нужен из /jobs.
         if (sentNow && state == PlannerJobState::Done) continue;
@@ -242,7 +273,7 @@ void clientTask(void*) {
       }
     }
     if (questionAnswered && !downloadedAnswer && !operationError) {
-      if (answerReady.load()) continue;
+      if (answerReady.load()) continue;  // Ждём, пока скетч заберёт предыдущий ответ.
       downloadedAnswer = downloadAnswer(jobId);
       if (!downloadedAnswer) {
         if (++answerAttempts < MAX_ANSWER_ATTEMPTS) continue;
@@ -250,7 +281,7 @@ void clientTask(void*) {
       }
     }
     if (!operationDone) continue;
-    // У вопроса уже есть результат на сервере, поэтому обновление списка не требуется.
+    // У вопроса уже есть результат на сервере, поэтому обновление списка не требуется
     const bool finished = questionAnswered ? finishPendingOperation(operation) : syncCatalog(&operation);
     if (finished) {
       if (downloadedAnswer) answerReady.store(true);

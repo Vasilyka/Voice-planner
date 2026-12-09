@@ -34,13 +34,13 @@ struct Button {
     changedAt = millis();
   }
 
-  bool poll(int pin, uint32_t now) {
+  bool poll(int pin, uint32_t now) {      // проверяем изменение
     const bool down = digitalRead(pin) == LOW;
     if (down != raw) {
       raw = down;
       changedAt = now;
     }
-    if (pressed == raw || now - changedAt < DEBOUNCE_MS) return false;
+    if (pressed == raw || now - changedAt < DEBOUNCE_MS) return false;   // Ждём 30 мс стабильного изменения
     pressed = raw;
     return true;
   }
@@ -161,7 +161,7 @@ void beginRecording() {
                  unsavedAudio ? "RECORDING NOT SAVED" : "STORAGE FULL");
     return;
   }
-  // Убираем кадры до нажатия; тактирование микрофона не прерываем.
+  // Убираем кадры до нажатия
   for (int i = 0; i < 16; ++i) {
     size_t discarded = 0;
     i2s_channel_read(microphone, inputFrames, sizeof(inputFrames), &discarded, 0);
@@ -171,7 +171,7 @@ void beginRecording() {
   peak = 0;
   clippedSamples = 0;
   bufferFull = false;
-  recording = true;
+  recording = true;     // статус записи
   lastAudioAt = millis();
   setLed(true);
   updateScreen(ScreenState::Recording, "SPEAK NOW");
@@ -179,8 +179,8 @@ void beginRecording() {
 }
 
 bool saveAudioToQueue() {
-  makeWavHeader(wavBuffer, static_cast<uint32_t>(pcmBytes), SAMPLE_RATE);  // дописывает заголовок и передаёт всё в хранилище
-  unsavedAudio = !saveRecording(wavBuffer, WAV_HEADER_BYTES + pcmBytes);
+  makeWavHeader(wavBuffer, static_cast<uint32_t>(pcmBytes), SAMPLE_RATE);  // дописывает заголовок
+  unsavedAudio = !saveRecording(wavBuffer, WAV_HEADER_BYTES + pcmBytes);   // передаёт всё в хранилище
   if (unsavedAudio) {                  // Если файл не сохранён, оставляет звук в RAM
     Serial.println("Запись осталась в RAM. Команда r повторяет сохранение.");
     updateScreen(ScreenState::Error, "RECORDING NOT SAVED");
@@ -192,7 +192,7 @@ bool saveAudioToQueue() {
 }
 
 void finishRecording(bool sendAudio) {
-  recording = false;
+  recording = false;              // выкл запись
   notifyRecordingFinished();
   waitForRelease = true;
   setLed(false);
@@ -228,11 +228,11 @@ void movePlanner(int direction) {
 }
 
 void handleShortPress() {
-  if (!canBrowseTasks() || !tableIsVisible() || tableAtPress != tableVersion) return;
+  if (!canBrowseTasks() || !tableIsVisible() || tableAtPress != tableVersion) return; // Нажатие должно относиться к видимому кадру
   if (plannerView.selection < 0) {
-    if (plannerView.count == 0) return;
+    if (plannerView.count == 0) return;          // первое короткое нажатие выделяет дело
     plannerView.selection = plannerView.page * TASKS_PER_PAGE;
-  } else if (plannerView.selectedTask.id[0]) {
+  } else if (plannerView.selectedTask.id[0]) {   // второе удаляет его
     if (!saveDeletion(plannerView.selectedTask)) {
       updateScreen(ScreenState::Error, "DELETE NOT SAVED");
       return;
@@ -255,9 +255,9 @@ void pollButtons() {
     }
     return;
   }
-  if (mainChanged && mainButton.pressed) {
+  if (mainChanged && mainButton.pressed) {    // запоминаем время и номер видимого кадра
     mainPressedAt = now;
-    mainPressHandled = waitForRelease;
+    mainPressHandled = waitForRelease;   // флаг для выполнения только 1 раз
     tableAtPress = tableIsVisible() ? tableVersion : 0;
   }
   if (screenState == ScreenState::Error) mainPressHandled = true;
@@ -278,7 +278,7 @@ void pollButtons() {
   }
   if (!mainButton.raw && !mainButton.pressed && now - mainButton.changedAt >= DEBOUNCE_MS)
     waitForRelease = false;
-  if (!mainButton.raw && !mainButton.pressed && canBrowseTasks()) {  // передача сигнала боковыми кнопками
+  if (!mainButton.raw && !mainButton.pressed && canBrowseTasks()) {  //  боковые кнопки двигают страницу или выделение
     if (previousPressed) movePlanner(-1);
     else if (nextPressed) movePlanner(1);
   }
@@ -287,7 +287,7 @@ void pollButtons() {
 void readMicrophone() {
   size_t received = 0;
   const esp_err_t error = i2s_channel_read(microphone, inputFrames, sizeof(inputFrames),
-                                         &received, recording ? 20 : 0);
+                                         &received, recording ? 20 : 0);  // получение очередной порции данных
   if (error != ESP_OK && error != ESP_ERR_TIMEOUT) {
     Serial.printf("Ошибка чтения I2S: %s\n", esp_err_to_name(error));
     if (recording) finishRecording(false);
@@ -295,7 +295,7 @@ void readMicrophone() {
     updateScreen(ScreenState::Error, "I2S READ");
     return;
   }
-  if (!recording) return;  // Вне записи кадры только выбрасываем.
+  if (!recording) return;  // Вне записи кадры только выбрасываем
   if (received > 0) lastAudioAt = millis();
   if (millis() - lastAudioAt > 1000) {
     Serial.println("I2S не выдаёт данные. Запись остановлена; проверь микрофон.");
@@ -317,7 +317,7 @@ void readMicrophone() {
     if (clipped) ++clippedSamples;
     const int level = sample < 0 ? -static_cast<int>(sample) : static_cast<int>(sample);
     if (level > peak) peak = level;
-    putLe16(wavBuffer + WAV_HEADER_BYTES + pcmBytes, static_cast<uint16_t>(sample));
+    putLe16(wavBuffer + WAV_HEADER_BYTES + pcmBytes, static_cast<uint16_t>(sample));  // Дописываем отсчёт после заголовка.
     pcmBytes += 2;
   }
 }
@@ -365,11 +365,11 @@ void setup() {
   setLed(false);
   Serial.println("Voice-planner: INMP441 -> WAV -> HTTP");
   if (!beginStatusDisplay()) Serial.println("DISPLAY ERROR: task allocation failed.");
-  storageReady = beginOfflineStore();
-  ready = setupMicrophone() && allocateAudio();
+  storageReady = beginOfflineStore();  //  хранилище
+  ready = setupMicrophone() && allocateAudio();   // готовы ли микрофон и аудиобуфер
   if (!storageReady) updateScreen(ScreenState::Error, "STORAGE FAILED");
   else if (!ready) updateScreen(ScreenState::Error, "MIC OR MEMORY");
-  else showOfflinePlanner(false);
+  else showOfflinePlanner(false);  // показываем сохранённый список
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(ssid, password);
@@ -384,12 +384,12 @@ void setup() {
 void handleOfflineEvents() {
   if (recording || mainButton.pressed || screenState == ScreenState::Error ||
       screenState == ScreenState::Answer) return;
-  if (takePlannerAnswer(plannerPixels)) {
+  if (takePlannerAnswer(plannerPixels)) {  // Забираем готовое изображение ответа Алисы
     screenState = ScreenState::Answer;
     showAnswer(plannerPixels);
     return;
   }
-  if (const char* failure = takePlannerError()) {
+  if (const char* failure = takePlannerError()) {  // Сообщение об ошибке
     updateScreen(ScreenState::Error, failure);
     return;
   }
@@ -404,7 +404,7 @@ void loop() {
   if (ready) readMicrophone();
   pollWifi();
   setLed(recording ? !bufferFull : plannerUploading());
-  handleOfflineEvents();
+  handleOfflineEvents();        // проверка ответа от сервера
   restorePlannerAfterError();
   while (Serial.available()) {
     const char command = Serial.read();

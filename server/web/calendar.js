@@ -229,6 +229,7 @@ function render() {
 
 async function request(path, options = {}) {
   const response = await fetch(path, { cache: "no-store", ...options });
+  if (response.status === 401) window.location.assign("/login");
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     if (typeof data.detail === "string") throw new Error(data.detail);

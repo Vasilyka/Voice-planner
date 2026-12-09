@@ -168,8 +168,8 @@ void rememberDay(int64_t uptime) {
 }
 
 bool saveOperation(PendingOperation& operation, const uint8_t* bytes, size_t size) {
-  operation.sequence = lastSequence + 1;   // следующий порядк номер
-  File file = LittleFS.open(STAGED_OPERATION, FILE_WRITE);   // открывает файл в RAM и записывает данные
+  operation.sequence = lastSequence + 1;   // следующий порядк. номер
+  File file = LittleFS.open(STAGED_OPERATION, FILE_WRITE);   // открывает файл и записывает данные
   if (!file) return false;
   const bool written = file.write(bytes, size) == size;   // проверка записи
   file.flush();
@@ -177,7 +177,7 @@ bool saveOperation(PendingOperation& operation, const uint8_t* bytes, size_t siz
   file = LittleFS.open(STAGED_OPERATION);
   const bool complete = written && file && file.size() == size;
   file.close();
-  if (!complete || !LittleFS.rename(STAGED_OPERATION, operationPath(operation).c_str())) {
+  if (!complete || !LittleFS.rename(STAGED_OPERATION, operationPath(operation).c_str())) {  // Переименовывает
     LittleFS.remove(STAGED_OPERATION);
     return false;
   }

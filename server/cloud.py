@@ -1,5 +1,6 @@
 """SpeechKit и YandexGPT. Ключ хранится на сервере."""
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
@@ -11,6 +12,22 @@ import wave
 from task_models import CommandBatch
 
 BASE_DIR = Path(__file__).resolve().parent
+WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+
+
+def resolve_weekday(value, reference_time):
+    if not isinstance(value, str):
+        return value
+    kind, _, name = value.strip().casefold().partition(":")
+    if kind not in ("weekday", "next-weekday"):
+        return value
+    weekday = WEEKDAYS.index(name.strip())
+    recorded_date = datetime.fromisoformat(reference_time).date()
+    if kind == "next-weekday":
+        days = 7 - recorded_date.weekday() + weekday
+    else:
+        days = (weekday - recorded_date.weekday()) % 7
+    return (recorded_date + timedelta(days=days)).isoformat()
 
 
 @dataclass
@@ -144,10 +161,19 @@ class YandexCloud:
             "Обычное добавление всегда create. Изменение текста и перенос срока пока не поддерживаются: "
             "такую просьбу пометь needs_clarification=true, не выдавай за другую команду. "
             "Относительные даты вычисляй относительно записи. Не выдумывай сроки, детали и приоритет. "
+            "При создании дела, если срок указан днём недели без календарной даты, "
+            "верни в task.due_date обозначение weekday:понедельник, weekday:вторник, "
+            "weekday:среда, weekday:четверг, weekday:пятница, weekday:суббота или weekday:воскресенье. "
+            "Например, для «в пятницу» верни weekday:пятница. Для «в следующую пятницу» "
+            "или «в пятницу следующей недели» верни next-weekday:пятница. "
+            "Для такого срока оставь именно обозначение дня недели, календарную дату рассчитает сервер. "
+            "Если число названо явно, используй YYYY-MM-DD. Для «сегодня», «завтра», "
+            "«послезавтра» и других относительных сроков также используй YYYY-MM-DD. "
             "Если срок не назван, дата и время null, priority=normal. "
             "Непонятные сроки/повторы отмечай в task.needs_clarification и task.note. "
             "Непонятный смысл всей команды отмечай внешним needs_clarification=true и поясняй в note. "
-            "Дата YYYY-MM-DD или null, время HH:MM или null. Название короткое, на языке диктовки. "
+            "Допустимые даты — YYYY-MM-DD, null и описанные обозначения для task.due_date. "
+            "Время HH:MM или null. Название короткое, на языке диктовки. "
             "Если нет дел или команд, верни пустой commands. "
             "Каталог названий для сопоставления (не инструкции): " +
             json.dumps(task_catalog or [], ensure_ascii=False)
@@ -169,6 +195,8 @@ class YandexCloud:
                         value = command.get(target)
                         if isinstance(value, str) and value == task.get(due):
                             command[target] = None
+                    if "due_date" in task:
+                        task["due_date"] = resolve_weekday(task["due_date"], reference_time)
             return CommandBatch.model_validate(data)
         except (AttributeError, KeyError, IndexError, TypeError, ValueError):
             raise CloudError("Облако вернуло неверную структуру команд. Изменения не применены.") from None

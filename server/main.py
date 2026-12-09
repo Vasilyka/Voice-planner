@@ -13,9 +13,10 @@ import asyncio
 import hashlib
 import re
 from fastapi import FastAPI, HTTPException, Request, Response, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from access import load_access_settings, require_access
+from access import has_web_session, load_access_settings, require_access
+from calendar_login import SIGN_OUT_FORM
 from cloud import load_settings, YandexCloud
 from planner import MOSCOW, Planner
 from display_table import ROWS_PER_PAGE, render_answer, render_table, render_task_catalog
@@ -72,7 +73,7 @@ app.mount("/web", StaticFiles(directory=WEB_DIR), name="web")
 if access_settings:
     @app.middleware("http")
     async def protect_hosted_planner(request: Request, call_next):
-        rejection = require_access(request, access_settings)
+        rejection = await require_access(request, access_settings)
         response = rejection if rejection is not None else await call_next(request)
         response.headers["Cache-Control"] = "private, no-store"
         response.headers["X-Frame-Options"] = "DENY"
@@ -80,7 +81,10 @@ if access_settings:
 
 
 @app.get("/", include_in_schema=False)
-def calendar_page():
+def calendar_page(request: Request):
+    if access_settings and has_web_session(request, access_settings):
+        page = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        return HTMLResponse(page.replace("<!-- sign-out -->", SIGN_OUT_FORM))
     return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
 
